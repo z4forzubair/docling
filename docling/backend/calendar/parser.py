@@ -3,7 +3,9 @@
 
 """Read iCalendar (RFC 5545) content into a tree of components."""
 
+import codecs
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 _FOLD_BYTES = re.compile(rb"\r\n[ \t]|\n[ \t]|\r[ \t]")
@@ -13,6 +15,8 @@ _NAME = re.compile(r"[A-Za-z0-9_-]+")
 _PARAM_VALUE = re.compile(r'[^";:,]*')
 _CARET = re.compile(r"\^([n^'])")
 _CARET_CHARS = {"n": "\n", "^": "^", "'": '"'}
+_QP_BYTES = re.compile(r"(?:=[0-9A-Fa-f]{2})+")
+_DELIMITER_LINE = re.compile(r"(?:BEGIN|END):[A-Za-z0-9-]+", re.IGNORECASE)
 
 # Properties whose value type is TEXT, so backslash escapes apply.
 _TEXT_PROPERTIES = frozenset(
@@ -201,7 +205,7 @@ def parse_components(text: str) -> list[Component]:
     roots: list[Component] = []
     stack: list[Component] = []
     # str.splitlines() would also break on U+2028 and similar inside a value.
-    for line in _LINE_BREAK.split(text):
+    for line in _content_lines(text):
         prop = _parse_line(line)
         if prop is None:
             continue
@@ -222,6 +226,59 @@ def parse_components(text: str) -> list[Component]:
         if stack:
             stack[-1].properties.append(prop)
     return roots
+
+
+def _content_lines(text: str) -> Iterator[str]:
+    """Split unfolded text into content lines.
+
+    A quoted-printable value of vCalendar 1.0 goes on to the next line after a
+    trailing "=". Such lines are joined, but never across a BEGIN or END line.
+    """
+    lines = _LINE_BREAK.split(text)
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if line.endswith("="):
+            prop = _parse_line(line)
+            if prop is not None and _is_quoted_printable(prop.params):
+                parts = [line]
+                while (
+                    parts[-1].endswith("=")
+                    and index < len(lines)
+                    and not _DELIMITER_LINE.fullmatch(lines[index])
+                ):
+                    parts[-1] = parts[-1][:-1]
+                    parts.append(lines[index])
+                    index += 1
+                line = "".join(parts).removesuffix("=")
+        yield line
+
+
+def _is_quoted_printable(params: dict[str, str]) -> bool:
+    return (
+        "QUOTED-PRINTABLE" in params
+        or params.get("ENCODING", "").upper() == "QUOTED-PRINTABLE"
+    )
+
+
+def _decode_quoted_printable(value: str, charset: str) -> str:
+    try:
+        codec = codecs.lookup(charset).name
+    except LookupError:
+        codec = "utf-8"
+    # Punycode decoding takes quadratic time.
+    if codec == "punycode":
+        codec = "utf-8"
+
+    def decode(match: re.Match[str]) -> str:
+        data = bytes.fromhex(match.group().replace("=", ""))
+        try:
+            return data.decode(codec, errors="replace")
+        except (LookupError, UnicodeError):
+            return data.decode("utf-8", errors="replace")
+
+    return _LINE_BREAK.sub("\n", _QP_BYTES.sub(decode, value))
 
 
 def _parse_line(line: str) -> Property | None:
@@ -265,6 +322,8 @@ def _parse_line(line: str) -> Property | None:
     if pos >= len(line) or line[pos] != ":":
         return None
     raw_value = line[pos + 1 :]
+    if _is_quoted_printable(params):
+        raw_value = _decode_quoted_printable(raw_value, params.get("CHARSET", "utf-8"))
     is_text = name in _TEXT_PROPERTIES or params.get("VALUE", "").upper() == "TEXT"
     if name in _LIST_PROPERTIES:
         values = _split_list(raw_value, unescape=is_text)

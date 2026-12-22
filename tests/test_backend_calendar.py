@@ -119,6 +119,36 @@ def test_utf16_file_is_unfolded_after_decoding(converter):
     assert "Résumé review" in texts
 
 
+def test_quoted_printable_values_are_decoded(converter):
+    """vCalendar 1.0 writes long or non-ASCII values as quoted-printable.
+
+    A "=" at the end of a line continues the value on the next one. Without
+    that, the continuation lines have no property name and were dropped.
+    """
+    raw = _calendar(
+        "BEGIN:VCALENDAR",
+        "VERSION:1.0",
+        "BEGIN:VEVENT",
+        "SUMMARY;ENCODING=QUOTED-PRINTABLE;CHARSET=UTF-8:Caf=C3=A9 =3D bar",
+        "LOCATION;QUOTED-PRINTABLE;CHARSET=windows-1252:Z=FCrich",
+        "DESCRIPTION;ENCODING=QUOTED-PRINTABLE:Bring the slides=0D=0Aand =",
+        "the budget =",
+        "sheet.",
+        "COMMENT;ENCODING=QUOTED-PRINTABLE:Cut off=",
+        "END:VEVENT",
+        "END:VCALENDAR",
+    )
+
+    texts = _texts(_convert(converter, raw).document)
+
+    assert texts == [
+        "Café = bar",
+        "Location: Zürich",
+        "Comment: Cut off",
+        "Bring the slides\nand the budget sheet.",
+    ]
+
+
 def test_missing_end_does_not_swallow_the_next_entry(converter):
     """A BEGIN that the open component cannot hold closes it first.
 
